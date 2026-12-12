@@ -31,6 +31,13 @@ spec:
           volumeMounts:
             - name: tun
               mountPath: /dev/net/tun
+          ports:
+            # gluetun's built-in healthcheck server returns 200 (empty body -> up=1)
+            # while the VPN tunnel passes live dial checks and 500 (-> up=0) when it
+            # fails. Named `metrics` so the mediaserver NetworkPolicy allows vmagent.
+            - name: metrics
+              containerPort: 9999
+              protocol: TCP
           env:
             - { name: VPN_SERVICE_PROVIDER, value: {{ .Values.vpn.serviceProvider | quote }} }
             - { name: VPN_TYPE,             value: {{ .Values.vpn.type | quote }} }
@@ -40,10 +47,11 @@ spec:
             - { name: WIREGUARD_ADDRESSES,     value: {{ .Values.vpn.addresses | quote }} }
             - { name: DNS_KEEP_NAMESERVER,     value: {{ .Values.vpn.dnsKeepNameserver | quote }} }
             - { name: FIREWALL_OUTBOUND_SUBNETS, value: {{ .Values.vpn.firewallOutboundSubnets | quote }} }
-            # allow the kubelet readiness probe + ingress to reach the web UI through
-            # gluetun's killswitch (probe sources from the node IP under Cilium, which
-            # FIREWALL_OUTBOUND_SUBNETS alone doesn't cover for new inbound connections)
-            - { name: FIREWALL_INPUT_PORTS, value: {{ .Values.ports.webui | quote }} }
+            - { name: HEALTH_SERVER_ADDRESS,   value: ":9999" }
+            # allow kubelet readiness probe, ingress (webui), and vmagent (9999)
+            # through gluetun's killswitch (traffic from the node IP under Cilium
+            # is not covered by FIREWALL_OUTBOUND_SUBNETS for new inbound connections)
+            - { name: FIREWALL_INPUT_PORTS, value: "{{ .Values.ports.webui }},9999" }
             {{- with .Values.vpn.inputPorts }}
             # opens the VPN-forwarded peer port inbound so qbittorrent can seed
             - { name: FIREWALL_VPN_INPUT_PORTS, value: {{ . | quote }} }
