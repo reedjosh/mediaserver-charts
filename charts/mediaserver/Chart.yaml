@@ -2,7 +2,7 @@ apiVersion: v2
 name: mediaserver
 description: >-
   Umbrella chart that deploys the full media stack (jellyfin, radarr, sonarr,
-  prowlarr, transmission) and owns the shared config + data PVCs.
+  prowlarr, qbittorrent) and owns the shared config + data PVCs.
 type: application
 version: 0.1.0
 appVersion: "latest"
@@ -31,10 +31,6 @@ dependencies:
     version: 0.1.0
     repository: file://../exportarr-prowlarr
     condition: exportarr-prowlarr.enabled
-  - name: transmission
-    version: 0.1.0
-    repository: file://../transmission
-    condition: transmission.enabled
   - name: reencoder
     version: 0.1.0
     repository: file://../reencoder

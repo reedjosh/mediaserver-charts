@@ -17,14 +17,11 @@ dependencies:
 - name: exportarr-prowlarr
   repository: file://../exportarr-prowlarr
   version: 0.1.0
-- name: transmission
-  repository: file://../transmission
-  version: 0.1.0
 - name: reencoder
   repository: file://../reencoder
   version: 0.1.0
 - name: qbittorrent
   repository: file://../qbittorrent
   version: 0.1.0
-digest: sha256:24f1b5b4ce214f096cb971d8879c2c5f7d28496b739c566e721718683bd32040
-generated: "2026-08-01T21:22:20.336369233-05:00"
+digest: sha256:99328213653cfd393f2756f669664d8f03634bedddf2cb100df57bdc4ca6cfd5
+generated: "2026-12-13T14:16:27.410991189-06:00"
