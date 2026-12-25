@@ -12,10 +12,10 @@ job:
                              # (idempotent script resumes; raise further if needed)
 
 image:
-  # CPU-only ffmpeg today. For NVENC later, swap to an ffmpeg image built with
-  # nvenc support and set gpu.enabled=true (see below).
+  # Hold FFmpeg 8.1.x (NVENC API 13.0) to match jayrdl3803's 595.x NVIDIA driver;
+  # FFmpeg 9.x requires NVENC API 13.1 (driver 610+).
   repository: lscr.io/linuxserver/ffmpeg
-  tag: 9.0.2-cli-ls87@sha256:6547359fac23a2747e606d380e10267b2923a38f68485d9cacefd039e74d3aa8
+  tag: 8.1.2-cli-ls76@sha256:2e7000921be8de2704a4f27dfd3d988562697a346eaabb937a81046c306f0af7
   pullPolicy: IfNotPresent
 
 storage:
@@ -39,6 +39,7 @@ encode:
                         # discard it, keep the original, and tombstone the file (never re-try).
   threads: "6"          # cap ffmpeg decode/filter threads. All of them NUMA-pin to CPU pkg1
                         # (GPU is on proc 2's PCIe lanes) - uncapped they ran pkg1 to 85°C.
+  convertDts: true      # convert DTS audio tracks to AC3 (5.1 max at 640k) for Android TV direct play
 
 select:
   maxFiles: "20"        # cap files per run so a night's work is bounded

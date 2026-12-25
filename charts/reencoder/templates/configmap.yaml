@@ -23,6 +23,7 @@ data:
     find "$TRASH" -type d -empty -delete 2>/dev/null
 
     # Pick the encoder: hardware (NVENC/VAAPI) if GPU enabled, else software.
+    NVENC_PIXFMT="$PIXFMT"
     if [ "${GPU_ENABLED:-0}" = "1" ]; then
       if [ "$GPU_VENDOR" = "intel" ]; then
         [ "$CODEC" = "av1" ] && ENC="av1_vaapi" || ENC="hevc_vaapi"
@@ -31,8 +32,9 @@ data:
         [ "$CODEC" = "av1" ] && ENC="av1_nvenc" || ENC="hevc_nvenc"
         # NVDEC decode; ffmpeg falls back to software for codecs NVDEC can't handle.
         # Decoded frames land in system RAM (no -hwaccel_output_format cuda) so the
-        # -pix_fmt software filter below keeps working.
+        # -pix_fmt software filter below keeps working. NVENC uses p010le for 10-bit.
         HWOPTS="-hwaccel cuda"
+        [ "$NVENC_PIXFMT" = "yuv420p10le" ] && NVENC_PIXFMT="p010le"
       fi
       QOPT="-cq $CRF"
     else
@@ -40,40 +42,77 @@ data:
       HWOPTS=""
       QOPT="-crf $CRF -preset $PRESET"
     fi
-    echo "reencoder: codec=$CODEC encoder=$ENC crf=$CRF maxFiles=$MAX_FILES (>${MIN_SIZE_MB}MB, skipHDR=$SKIP_HDR skip4K=$SKIP_4K, maxrate=${REENCODE_MAXRATE_PCT:-100}%-of-source keepIfUnder=${KEEP_MAX_PCT:-90}%)"
+    echo "reencoder: codec=$CODEC encoder=$ENC crf=$CRF convertDts=${CONVERT_DTS:-1} maxFiles=$MAX_FILES (>${MIN_SIZE_MB}MB, skipHDR=$SKIP_HDR skip4K=$SKIP_4K, maxrate=${REENCODE_MAXRATE_PCT:-100}%-of-source keepIfUnder=${KEEP_MAX_PCT:-90}%)"
 
     count=0
-    find "$ROOT" -type f \( -name '*.mkv' -o -name '*.mp4' -o -name '*.avi' -o -name '*.m4v' \) | sort | while IFS= read -r f; do
+    ok_count=0
+    fail_count=0
+    find "$ROOT" -type f \( -name '*.mkv' -o -name '*.mp4' -o -name '*.avi' -o -name '*.m4v' \) | sort | {
+    while IFS= read -r f; do
       [ "$count" -ge "$MAX_FILES" ] && { echo "reached maxFiles=$MAX_FILES"; break; }
 
       sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
       [ "$sz" -lt $(( MIN_SIZE_MB * 1024 * 1024 )) ] && continue
 
       rel="${f#$ROOT/}"
-      # Tombstone: a prior run already re-encoded this and it came out no smaller, so
-      # skip it forever instead of burning hours re-encoding it to (again) no gain.
-      if [ -f "$SKIPLIST" ] && grep -Fxq "$rel" "$SKIPLIST"; then continue; fi
 
-      # head -1 + strip whitespace: guard against multi-stream output / stray CR-LF
-      # that previously broke the skip checks (re-encoded an HEVC HDR file by mistake)
-      vc=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$f" 2>/dev/null | head -1 | tr -d '[:space:]')
-      case "$vc" in hevc|av1|"") continue ;; esac        # already efficient (or unreadable)
+      # Use default=nw=1:nk=1 (NOT csv) and strip commas/CR/whitespace so files with
+      # extra trailing fields never break the skip checks ("hevc," previously slipped through).
+      vc=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$f" 2>/dev/null | head -1 | tr -d ',[:space:]')
+      [ -z "$vc" ] && continue
 
-      h=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$f" 2>/dev/null | head -1 | tr -d '[:space:]')
-      [ "$SKIP_4K" = "1" ] && [ "${h:-0}" -gt 1100 ] && continue
+      h=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of default=nw=1:nk=1 "$f" 2>/dev/null | head -1 | tr -d ',[:space:]')
+      ct=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer -of default=nw=1:nk=1 "$f" 2>/dev/null | head -1 | tr -d ',[:space:]')
 
-      ct=$(ffprobe -v error -select_streams v:0 -show_entries stream=color_transfer -of csv=p=0 "$f" 2>/dev/null | head -1 | tr -d '[:space:]')
+      # Decide whether video needs re-encoding (legacy codec, within 4K/HDR policy, not tombstoned).
+      video_needed=1
+      case "$vc" in hevc|av1) video_needed=0 ;; esac
+      [ "$SKIP_4K" = "1" ] && [ "${h:-0}" -gt 1100 ] && video_needed=0
       if [ "$SKIP_HDR" = "1" ]; then
-        case "$ct" in smpte2084|arib-std-b67) continue ;; esac
+        case "$ct" in smpte2084|arib-std-b67) video_needed=0 ;; esac
       fi
+      if [ "$video_needed" = "1" ] && [ -f "$SKIPLIST" ] && grep -Fxq "$rel" "$SKIPLIST"; then
+        video_needed=0
+      fi
+
+      # Check audio streams: convert DTS to AC3 (5.1 max at 640k; stereo at 192k)
+      # because Android TV / ExoPlayer direct-play chokes on DTS seeking. Copy all
+      # other audio codecs bit-exact.
+      AUDOPT=""
+      has_dts=0
+      if [ "${CONVERT_DTS:-1}" = "1" ]; then
+        i=0
+        for line in $(ffprobe -v error -select_streams a -show_entries stream=codec_name,channels -of compact=p=0:nk=1 "$f" 2>/dev/null | tr -d '\r'); do
+          ac="${line%%|*}"
+          rest="${line#*|}"
+          ch="${rest%%|*}"
+          if [ "$ac" = "dts" ]; then
+            has_dts=1
+            if [ "${ch:-6}" -gt 6 ]; then
+              AUDOPT="$AUDOPT -c:a:$i ac3 -ac:a:$i 6 -b:a:$i 640k"
+            elif [ "${ch:-6}" -le 2 ]; then
+              AUDOPT="$AUDOPT -c:a:$i ac3 -b:a:$i 192k"
+            else
+              AUDOPT="$AUDOPT -c:a:$i ac3 -b:a:$i 640k"
+            fi
+          else
+            AUDOPT="$AUDOPT -c:a:$i copy"
+          fi
+          i=$((i+1))
+        done
+      fi
+      [ -z "$AUDOPT" ] && AUDOPT="-c:a copy"
+
+      audio_needed="$has_dts"
+      [ "$video_needed" = "0" ] && [ "$audio_needed" = "0" ] && continue
 
       # Equal-quality heuristic: CRF still drives quality, but cap the output bitrate
       # at a share of the SOURCE bitrate (kbps = bytes/125/sec). HEVC at <= the
       # source's bitrate is >= its quality, and capping makes bloat impossible even
       # before we measure the result.
-      dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" 2>/dev/null | cut -d. -f1)
+      dur=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$f" 2>/dev/null | head -1 | tr -d ',[:space:]' | cut -d. -f1)
       kbps=0; RATEOPT=""
-      if [ "${dur:-0}" -gt 0 ]; then
+      if [ "$video_needed" = "1" ] && [ "${dur:-0}" -gt 0 ]; then
         kbps=$(( sz / 125 / dur ))
         cap=$(( kbps * ${REENCODE_MAXRATE_PCT:-100} / 100 ))
         # Scoped to v:0 — the cover-art video streams below are copied, not encoded.
@@ -122,7 +161,18 @@ data:
       [ -z "$SUBOPT" ] && SUBOPT="-c:s copy"
 
       out="${f%.*}.reencode.tmp.mkv"
-      echo ">> $f  ($vc ${h}p $((sz/1024/1024))MB ${kbps}kbps) -> $CODEC"
+      if [ "$video_needed" = "1" ]; then
+        RUN_HWOPTS="$HWOPTS"
+        VIDOPT="-c:v copy -c:v:0 $ENC $QOPT $RATEOPT -pix_fmt:v:0 $NVENC_PIXFMT"
+        action="$CODEC"
+        [ "$audio_needed" = "1" ] && action="$CODEC+ac3"
+        echo ">> $f  ($vc ${h}p $((sz/1024/1024))MB ${kbps}kbps) -> $action"
+      else
+        RUN_HWOPTS=""
+        VIDOPT="-c:v copy"
+        echo ">> $f  ($vc ${h}p $((sz/1024/1024))MB dts) -> copy+ac3"
+      fi
+
       # -threads caps decode (incl. software fallback) + encode; -filter_threads caps the
       # pix_fmt conversion. All ffmpeg work NUMA-pins to the GPU's socket (proc 2), so
       # uncapped threads turn one package into a hotspot while the other idles.
@@ -135,14 +185,14 @@ data:
       # aborts the WHOLE file. That silently failed every single file for weeks.
       # -c:v copy keeps the artwork bit-exact; -c:v:0 re-encodes the real video.
       # shellcheck disable=SC2086
-      if ffmpeg -nostdin -y -threads "${THREADS:-6}" -filter_threads "${THREADS:-6}" $HWOPTS -i "$f" \
-                -map 0 $DROPOPT -threads "${THREADS:-6}" -c:v copy -c:v:0 "$ENC" $QOPT $RATEOPT -pix_fmt:v:0 "$PIXFMT" \
-                -c:a copy $SUBOPT "$out" </dev/null 2>/tmp/ff.log; then
-        d2=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$out" 2>/dev/null | cut -d. -f1)
+      if ffmpeg -nostdin -y -threads "${THREADS:-6}" -filter_threads "${THREADS:-6}" $RUN_HWOPTS -fflags +genpts -i "$f" \
+                -map 0 $DROPOPT -threads "${THREADS:-6}" $VIDOPT \
+                $AUDOPT $SUBOPT "$out" </dev/null 2>/tmp/ff.log; then
+        d2=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$out" 2>/dev/null | head -1 | tr -d ',[:space:]' | cut -d. -f1)
         newsz=$(stat -c %s "$out" 2>/dev/null || echo 0)
         if [ ! -s "$out" ] || [ "${d2:-0}" -lt "$(( ${dur:-0} - 2 ))" ]; then
-          echo "   FAIL verify (dur ${dur:-?} vs ${d2:-?}) - keeping original"; rm -f "$out"
-        elif [ "$newsz" -ge "$(( sz * ${KEEP_MAX_PCT:-90} / 100 ))" ]; then
+          echo "   FAIL verify (dur ${dur:-?} vs ${d2:-?}) - keeping original"; rm -f "$out"; fail_count=$((fail_count+1))
+        elif [ "$audio_needed" = "0" ] && [ "$newsz" -ge "$(( sz * ${KEEP_MAX_PCT:-90} / 100 ))" ]; then
           # No meaningful gain -> discard re-encode, keep original untouched, and
           # tombstone so future runs never re-attempt this file.
           echo "   no gain: $((sz/1024/1024))MB -> $((newsz/1024/1024))MB - keeping original, tombstoned"
@@ -153,16 +203,18 @@ data:
           touch "$TRASH/$rel"          # stamp trash time for the retention purge
           mv "$out" "${f%.*}.mkv"
           echo "   ok: $((sz/1024/1024))MB -> $((newsz/1024/1024))MB (saved $(( (sz-newsz)/1024/1024 ))MB, original parked in trash)"
-          count=$((count+1))
+          count=$((count+1)); ok_count=$((ok_count+1))
         fi
       else
         # Surface the actual cause, not just the tail: ffmpeg reports the real error
-        # (encoder init, bad param, unsupported pix_fmt) well ABOVE its final
-        # "Conversion failed!" lines, so a plain tail hides it.
+        # (driver/nvenc mismatch, encoder init, bad param, unsupported pix_fmt) well
+        # ABOVE its final "Conversion failed!" lines, so a plain tail hides it.
         echo "   ffmpeg error - keeping original:"
-        grep -iE "error|failed|invalid|not supported|no capable" /tmp/ff.log | head -5
+        grep -iE "driver|minimum required|incompatible|error|failed|invalid|not supported|no capable" /tmp/ff.log | head -8
         tail -2 /tmp/ff.log
         rm -f "$out"
+        fail_count=$((fail_count+1))
       fi
     done
-    echo "reencoder: done"
+    echo "reencoder: done (processed=$count ok=$ok_count failed=$fail_count)"
+    }
