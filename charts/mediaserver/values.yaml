@@ -18,10 +18,6 @@ jellyfin:
     createConfig: true
     configClass: local-path
     configSize: 20Gi
-  image:
-    # Hold the installed 10.11 release; moving to 12.x migrates the database
-    # irreversibly, so take that upgrade deliberately.
-    tag: 10.11.11ubu2604-ls43@sha256:b8dcc7b71d0ea872b74314da4b995c0cf282b1778438c295996e7be88c70fdda
 radarr:
   enabled: true
 sonarr:
