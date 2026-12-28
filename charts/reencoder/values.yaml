@@ -58,3 +58,11 @@ gpu:
 resources:
   requests: { cpu: "1", memory: 2Gi }
   limits:   { cpu: "8", memory: 8Gi }    # NVENC offloads the encode; CPU only demuxes/filters
+
+jellyfin:
+  # Trigger a Jellyfin library scan when a run replaces at least one file
+  # (inotify does not fire across NFS mounts). API key lives in an out-of-band
+  # Secret (key: api-key); set existingSecret empty to disable.
+  url: http://jellyfin.mediaserver.svc.cluster.local:8096
+  existingSecret: reencoder-jellyfin
+  secretKey: api-key
