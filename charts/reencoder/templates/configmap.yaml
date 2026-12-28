@@ -217,4 +217,12 @@ data:
       fi
     done
     echo "reencoder: done (processed=$count ok=$ok_count failed=$fail_count)"
+    if [ "$ok_count" -gt 0 ] && [ -n "${JELLYFIN_URL:-}" ] && [ -n "${JELLYFIN_API_KEY:-}" ]; then
+      if curl -fsS -m 30 -X POST -H "Authorization: MediaBrowser Token=\"$JELLYFIN_API_KEY\"" \
+              "${JELLYFIN_URL%/}/Library/Refresh" >/dev/null; then
+        echo "reencoder: triggered Jellyfin library refresh"
+      else
+        echo "reencoder: WARNING: Jellyfin library refresh failed"
+      fi
+    fi
     }

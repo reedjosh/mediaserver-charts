@@ -59,6 +59,17 @@ spec:
                 # NVENC/NVDEC engines need the "video" driver capability.
                 - { name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,video,utility" }
                 {{- end }}
+                {{- if and .Values.jellyfin .Values.jellyfin.url }}
+                - { name: JELLYFIN_URL, value: {{ .Values.jellyfin.url | quote }} }
+                {{- end }}
+                {{- if and .Values.jellyfin .Values.jellyfin.existingSecret }}
+                - name: JELLYFIN_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.jellyfin.existingSecret }}
+                      key: {{ .Values.jellyfin.secretKey | default "api-key" }}
+                      optional: true
+                {{- end }}
               volumeMounts:
                 - { name: data,   mountPath: /data }
                 - { name: script, mountPath: /script, readOnly: true }
